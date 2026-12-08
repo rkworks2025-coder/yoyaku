@@ -55,6 +55,16 @@ jobs:
           echo "$GCP_SA_KEY" > service_account.json
           python main.py
 
+      # 失敗時のみ、ログイン失敗画面をArtifactsへ保存
+      - name: Upload Evidence
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verification-screenshots
+          path: evidence/
+          if-no-files-found: ignore
+          retention-days: 1
+
       - name: Upload collected data
         uses: actions/upload-artifact@v4
         with:

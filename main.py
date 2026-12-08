@@ -22,6 +22,10 @@
 #    - それでも失敗したステーションは最後にまとめてもう1周
 #    - 取得できなかったステーション/車両はJSON経由でwrite jobへ渡し、完了通知に添える
 #    - 再試行で順序が崩れないよう、結果は元のステーション順で組み立てる
+# 8. ★ログイン失敗時のエビデンス保存（2026-12-08）:
+#    - 失敗した時点の画面を evidence/ に撮影（ID・PW欄は空にしてから撮る）
+#    - URL・ページタイトル・入力欄の名前をログに出力
+#    - 「ログイン画面が出ない」と「ID・PW入力後に進まない」を別のエラーとして表示
 # ==========================================================
 import sys
 import os
@@ -44,6 +48,7 @@ STAGE = os.environ.get('STAGE', 'all').lower()
 NEEDS_SCRAPE = STAGE in ('scrape', 'all')
 NEEDS_WRITE = STAGE in ('write', 'all')
 COLLECTED_DATA_FILE = "collected_data.json"
+EVIDENCE_DIR = "evidence"  # ★ログイン失敗時の画面の保存先
 
 # Seleniumはscrape段階でのみ必要
 if NEEDS_SCRAPE:
@@ -288,6 +293,31 @@ if NEEDS_SCRAPE:
         return d
 
     # ==========================================================
+    # ★ログイン失敗時のエビデンス保存
+    # 公開リポジトリのArtifactsに載るため、入力欄を空にしてから撮影する
+    # （空にできなかった場合は撮影しない）
+    # ==========================================================
+    def save_login_evidence(d, attempt):
+        try:
+            # URLの ? や ; 以降にはセッション情報が入り得るためログに出さない
+            print(f"   [画面] URL: {re.split('[?;#]', d.current_url)[0]}")
+            print(f"   [画面] タイトル: {d.title}")
+            names = d.execute_script(
+                "var a = Array.from(document.querySelectorAll('input'));"
+                "a.forEach(function(e){ if (!['submit','button','hidden'].includes(e.type)) e.value = ''; });"
+                "return a.map(function(e){ return e.id || e.name || e.type; });"
+            )
+            print(f"   [画面] 入力欄: {', '.join(names) if names else 'なし'}")
+            os.makedirs(EVIDENCE_DIR, exist_ok=True)
+            filename = f"{EVIDENCE_DIR}/ERROR_LoginFailed_{attempt}.png"
+            if d.save_screenshot(filename):
+                print(f"   [写] 保存: {filename}")
+            else:
+                print("   [写] 撮影失敗")
+        except Exception as e:
+            print(f"   [写] 撮影失敗: {type(e).__name__}")
+
+    # ==========================================================
     # ★ログイン（成否確認つき・失敗時は1回だけ再試行）
     # ログイン成功後はURLからloginが消えることで判定する（yoyakuLongと同じ判定）
     # ==========================================================
@@ -296,7 +326,10 @@ if NEEDS_SCRAPE:
         for attempt in range(1, 3):
             try:
                 d.get(LOGIN_URL)
-                WebDriverWait(d, LOADING_WAIT_TIMEOUT).until(EC.presence_of_element_located((By.ID, "cardNo1")))
+                try:
+                    WebDriverWait(d, LOADING_WAIT_TIMEOUT).until(EC.presence_of_element_located((By.ID, "cardNo1")))
+                except TimeoutException:
+                    raise Exception(f"ログイン画面が表示されません（ID入力欄が{LOADING_WAIT_TIMEOUT}秒待っても出ない・ID/PWは未入力）") from None
                 d.find_element(By.ID, "cardNo1").clear()
                 d.find_element(By.ID, "cardNo1").send_keys(USER_ID_1)
                 d.find_element(By.ID, "cardNo2").clear()
@@ -304,7 +337,10 @@ if NEEDS_SCRAPE:
                 d.find_element(By.ID, "password").clear()
                 d.find_element(By.ID, "password").send_keys(PASSWORD)
                 d.find_element(By.ID, "password").send_keys(Keys.RETURN)
-                WebDriverWait(d, LOADING_WAIT_TIMEOUT).until(lambda x: "login" not in x.current_url.lower())
+                try:
+                    WebDriverWait(d, LOADING_WAIT_TIMEOUT).until(lambda x: "login" not in x.current_url.lower())
+                except TimeoutException:
+                    raise Exception(f"ID・PW入力後、{LOADING_WAIT_TIMEOUT}秒待ってもログイン画面から進みません") from None
                 d.get("https://dailycheck.tc-extsys.jp/tcrappsweb/web/routineStation.html")
                 sleep(2)
                 print("[ログイン] 成功")
@@ -312,6 +348,7 @@ if NEEDS_SCRAPE:
             except Exception as e:
                 last_err = e
                 print(f"   !! [ログイン失敗 {attempt}/2] {type(e).__name__}: {e}")
+                save_login_evidence(d, attempt)
                 if attempt < 2:
                     sleep(10)
         raise Exception(f"TMAへのログインに失敗しました（PWモード={PW_MODE}・2回試行）: {type(last_err).__name__}: {last_err}")
