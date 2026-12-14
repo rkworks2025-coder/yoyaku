@@ -2,7 +2,7 @@
 # 【GitHub Actions用】多摩・府中エリア巡回システム (JKS本体同時書き込み版)
 # 改修内容:
 # 1. 予約管理メイン(旧CarData_Ryu) と JKS本体(16HYziQ...) への同時同期機能
-# 2. 新設ステーション対応(inspectionlogにない場合は未登録として送信)
+# 2. 新設ステーション対応(inspectionlogにない場合は未登録として送信) → 9.により廃止
 # 3. エリア抽象化(多摩・府中のみ対象)
 # 4. ★プレート正規化追加: TMAページのタイトル表記(伝統的なスペース区切り
 #    ナンバー表示)をそのまま取り込まないよう、スクレイピング入口で
@@ -26,6 +26,11 @@
 #    - 失敗した時点の画面を evidence/ に撮影（ID・PW欄は空にしてから撮る）
 #    - URL・ページタイトル・入力欄の名前をログに出力
 #    - 「ログイン画面が出ない」と「ID・PW入力後に進まない」を別のエラーとして表示
+# 9. ★担当ステーション基準の取得（2026-12-14）:
+#    担当はステーション単位で、inspectionlog(本部リスト)に存在するステーションが担当。
+#    force_allを含む全モードで、inspectionlogに存在するステーションだけを取得する。
+#    inspectionlogに無いステーションは担当外として取得しない（2.の新設扱いは廃止）。
+#    force_allはステータス(checked等)による絞り込みのみ行わない
 # ==========================================================
 import sys
 import os
@@ -231,46 +236,51 @@ if NEEDS_SCRAPE:
     target_stations_raw = df_active.drop_duplicates(subset=['stationCd']).to_dict('records')
 
     # inspectionlogを用いた動的フィルタリング
-    if TARGET_AREA == 'force_all':
-        target_stations = target_stations_raw
-    else:
-        try:
-            inspection_sh_key = INSPECTION_SHEET_URL.split('/d/')[1].split('/edit')[0]
-            sh_inspection = with_retry(gc.open_by_key, inspection_sh_key, label="inspectionlog取得(open)")
-            ws_inspection = with_retry(sh_inspection.worksheet, "inspectionlog", label="inspectionlog取得(worksheet)")
-            inspection_values = with_retry(ws_inspection.get_all_values, label="inspectionlog取得(values)")
-        except Exception as e:
-            print(f"!! エラー: inspectionlogの取得に失敗しました。")
-            raise e
+    # ★担当ステーション基準（2026-12-14）: force_allも含め、inspectionlog(本部リスト)に
+    #   存在するステーションだけを取得対象にする。force_allはステータスによる絞り込みのみ行わない
+    try:
+        inspection_sh_key = INSPECTION_SHEET_URL.split('/d/')[1].split('/edit')[0]
+        sh_inspection = with_retry(gc.open_by_key, inspection_sh_key, label="inspectionlog取得(open)")
+        ws_inspection = with_retry(sh_inspection.worksheet, "inspectionlog", label="inspectionlog取得(worksheet)")
+        inspection_values = with_retry(ws_inspection.get_all_values, label="inspectionlog取得(values)")
+    except Exception as e:
+        print(f"!! エラー: inspectionlogの取得に失敗しました。")
+        raise e
 
-        def normalize_station_name(name):
-            if pd.isna(name) or name is None: return ""
-            return unicodedata.normalize('NFKC', str(name)).replace(' ', '').replace('　', '').lower()
+    def normalize_station_name(name):
+        if pd.isna(name) or name is None: return ""
+        return unicodedata.normalize('NFKC', str(name)).replace(' ', '').replace('　', '').lower()
 
-        inspection_status_map = {}
-        if len(inspection_values) > 1:
-            for row in inspection_values[1:]:
-                if len(row) > 5:
-                    norm_station = normalize_station_name(row[1])
-                    if norm_station:
-                        if norm_station not in inspection_status_map: inspection_status_map[norm_station] = []
-                        inspection_status_map[norm_station].append(str(row[5]).strip().lower())
+    inspection_status_map = {}
+    if len(inspection_values) > 1:
+        for row in inspection_values[1:]:
+            if len(row) > 5:
+                norm_station = normalize_station_name(row[1])
+                if norm_station:
+                    if norm_station not in inspection_status_map: inspection_status_map[norm_station] = []
+                    inspection_status_map[norm_station].append(str(row[5]).strip().lower())
 
-        final_target_stations = []
-        skip_statuses = ['checked', 'unnecessary', '7days_rule']
-        for item in target_stations_raw:
-            norm_station = normalize_station_name(item.get('station', ''))
-            if not norm_station: continue
+    final_target_stations = []
+    skip_statuses = ['checked', 'unnecessary', '7days_rule']
+    for item in target_stations_raw:
+        norm_station = normalize_station_name(item.get('station', ''))
+        if not norm_station: continue
 
-            if norm_station not in inspection_status_map:
-                print(f"   -> [未登録(新設)検知] 巡回対象に追加: {item.get('station')}")
-                final_target_stations.append(item)
-                continue
+        # ★担当外: inspectionlog(本部リスト)に存在しないステーションは取得しない
+        #   （旧仕様: 「未登録(新設)」として巡回対象に追加していた → 廃止）
+        if norm_station not in inspection_status_map:
+            print(f"   -> [担当外] inspectionlogに無いためスキップ: {item.get('station')}")
+            continue
 
-            if not all((s in skip_statuses) for s in inspection_status_map[norm_station]):
-                final_target_stations.append(item)
+        # force_allはステータスに関係なく全件取得
+        if TARGET_AREA == 'force_all':
+            final_target_stations.append(item)
+            continue
 
-        target_stations = final_target_stations
+        if not all((s in skip_statuses) for s in inspection_status_map[norm_station]):
+            final_target_stations.append(item)
+
+    target_stations = final_target_stations
 
     if len(target_stations) == 0:
         send_discord_notification(f"<@1474004343207366839> ⚠️ 【データなし】 {TARGET_AREA.upper()} 更新対象データがありません。")
